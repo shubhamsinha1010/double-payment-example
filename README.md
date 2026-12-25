@@ -14,6 +14,8 @@ One endpoint: `POST /bookings`. It books a seat for a show and records a payment
 
 Read [HOW_IT_WORKS.md](HOW_IT_WORKS.md) for the full story with an example.
 
+For the version built for 100k requests per second, see [scalable/](scalable/README.md).
+
 ## Why this approach
 
 Retries are normal. Phones lose signal, users tap twice, and load balancers retry.
