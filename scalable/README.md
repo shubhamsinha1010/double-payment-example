@@ -70,10 +70,15 @@ These are the cases interviewers ask about. Each one has a test.
 | User taps "Pay" ten times at once | One payment row (primary key), one charge (partner idempotency key), one booking. |
 | Partner charges the card, but the reply is lost | Payment stays `pending`. The reconciler asks the partner using the same key, then finishes it. |
 | Webhook arrives three times | `finalize` only moves a payment out of `pending` once. The other calls do nothing. |
+| The charge succeeds after we already marked the payment `failed` | The seat may belong to someone else by then, so the buyer is **refunded automatically**. If the refund fails, the reconciler tries again. |
 | Payment declined | Payment `failed`, and the seat is released so someone else can buy it. |
 | Redis loses data while a payment is in flight, and someone else pays for the same seat | The database `UNIQUE(show_id, seat)` rule lets only one booking in. The other buyer is **refunded automatically**. |
 | Redis node dies | `rebuild_seat_cache` copies every sold seat from the databases back into Redis. |
 | Server crashes between "database saved" and "Redis updated" | `finalize` always syncs Redis from the database, so the next retry, webhook or reconcile fixes it. |
+
+One case is not covered: a late charge whose webhook never arrives. The reconciler only looks at
+`pending` and `refund_pending` payments, so nothing would notice it. A real system also compares
+its payments with the partner's daily report.
 
 **Redis is fast but not the source of truth. The database is.**
 Redis decides who *gets to try* to pay. The database decides who *owns* the seat.
@@ -106,7 +111,7 @@ ticketing/
   payments/       partner interface (one adapter per partner) + fake partner
   ids.py          the hold id
   config.py       settings from TICKETING_* env vars
-tests/            25 tests, including a 1000-buyers-for-800-seats rush
+tests/            30 tests, including a 1000-buyers-for-800-seats rush
 loadtest/         Locust script for 100k buyers vs 80k seats
 ```
 
