@@ -55,6 +55,8 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
 
+If you ran an older version, delete `bookings.db` first. The table has a new column.
+
 Then open http://127.0.0.1:8000/docs, or try it with curl:
 
 ```bash
@@ -77,4 +79,6 @@ The tests check that:
 - the same key twice gives one payment
 - the same key with a different body is rejected
 - the same key while still in progress gets 409
+- a key left behind by a killed server works again after 60 seconds, for one retry only
+- a slow first request cannot replace the reply of the retry that took over
 - ten parallel requests for the same seat give only one booking

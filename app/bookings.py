@@ -2,8 +2,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.idempotency import save_response
-from app.models import Booking, Payment
+from app.idempotency import replay, save_response
+from app.models import Booking, IdempotencyRecord, Payment
 from app.schemas import BookingRequest, BookingResponse
 
 
@@ -32,6 +32,9 @@ def book_and_pay(
             status_code = 409
             body = {"detail": "Seat already booked"}
 
-        save_response(db, key, status_code, body)
+        if not save_response(db, key, status_code, body):
+            # We were slow and a retry finished first. Undo our work and send its reply.
+            db.rollback()
+            return replay(db.get(IdempotencyRecord, key))
         db.commit()
     return JSONResponse(body, status_code=status_code)

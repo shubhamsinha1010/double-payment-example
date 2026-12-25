@@ -1,3 +1,4 @@
+import time
 from typing import Any
 
 from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint
@@ -15,6 +16,7 @@ class IdempotencyRecord(Base):
     key: Mapped[str] = mapped_column(String(255), primary_key=True)
     request_hash: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(20))
+    started_at: Mapped[float] = mapped_column(default=time.time)
     response_code: Mapped[int | None]
     response_body: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
