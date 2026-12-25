@@ -1,0 +1,14 @@
+services:
+  redis:
+    image: redis:7.4
+    ports: ["6379:6379"]
+
+  shard0:
+    image: postgres:17
+    environment: { POSTGRES_PASSWORD: dev, POSTGRES_DB: tickets_0 }
+    ports: ["5432:5432"]
+
+  shard1:
+    image: postgres:17
+    environment: { POSTGRES_PASSWORD: dev, POSTGRES_DB: tickets_1 }
+    ports: ["5433:5432"]

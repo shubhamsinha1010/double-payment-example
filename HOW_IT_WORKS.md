@@ -29,19 +29,27 @@ The server keeps a table `idempotency_records`. For each key we store:
 - the key (this is the primary key, so it is unique)
 - a hash of the request body
 - the status: `in_progress` or `done`
+- the time the work started
 - the saved response (status code + body)
 
 When a request comes in:
 
 1. Try to insert the key with status `in_progress`.
 2. If the insert works, this request owns the key. Do the booking and payment.
+
    In the **same transaction**, save the response and set status to `done`.
 3. If the insert fails because the key already exists, look at the saved row:
    - Body hash is different: return **422**. The client reused a key for a different purchase. That is a bug on their side.
    - Status is `in_progress`: return **409**. The first request is still running. Try again soon.
+     If it started more than 60 seconds ago, the server that ran it probably died, so this retry takes over the key and does the work.
    - Status is `done`: return the saved response. Do not charge again.
 
 If the work crashes in a way we did not expect, we delete the key so the client can retry.
+If the whole server is killed, nobody can delete the key. That is why a retry may take over after 60 seconds.
+
+What if the first request was only slow, and it finishes after a retry took over?
+The seat rule still allows one booking. And once a key is `done` we never change or delete it,
+so the late request drops its own work and sends the saved reply.
 
 Why insert first and not "check, then insert"?
 Because "check, then insert" has a gap. Two requests can both check, both see nothing, and both go on.

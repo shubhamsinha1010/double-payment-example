@@ -14,6 +14,8 @@ One endpoint: `POST /bookings`. It books a seat for a show and records a payment
 
 Read [HOW_IT_WORKS.md](HOW_IT_WORKS.md) for the full story with an example.
 
+For the version built for 100k requests per second, see [scalable/](scalable/README.md).
+
 ## Why this approach
 
 Retries are normal. Phones lose signal, users tap twice, and load balancers retry.
@@ -55,6 +57,8 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
 
+If you ran an older version, delete `bookings.db` first. The table has a new column.
+
 Then open http://127.0.0.1:8000/docs, or try it with curl:
 
 ```bash
@@ -77,4 +81,6 @@ The tests check that:
 - the same key twice gives one payment
 - the same key with a different body is rejected
 - the same key while still in progress gets 409
+- a key left behind by a killed server works again after 60 seconds, for one retry only
+- a slow first request cannot replace the reply of the retry that took over
 - ten parallel requests for the same seat give only one booking
