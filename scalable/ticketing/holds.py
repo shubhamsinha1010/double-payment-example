@@ -105,7 +105,11 @@ class SeatHolds:
                 await self._redis.zrem(_quota_key(user_id, hold.show_id), hold.seat)
 
     async def forget(self, hold: HoldId, user_id: int) -> None:
+        """Stop counting the seat towards the user's cap, unless they hold or bought it again."""
         async with self._slots:
+            seat = await self._redis.get(self.seat_key(hold.show_id, hold.seat))
+            if seat is not None and seat.split("|")[1] == str(user_id):
+                return
             await self._redis.zrem(_quota_key(user_id, hold.show_id), hold.seat)
 
     async def mark_sold(self, hold: HoldId, user_id: int) -> None:

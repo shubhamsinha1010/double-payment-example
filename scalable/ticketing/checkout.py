@@ -22,8 +22,9 @@ class Checkout:
     """Turns a Redis hold into a paid booking.
 
     Every step is safe to repeat. The hold id is the payment's primary key and the partner's
-    idempotency key, and `finalize` only moves a payment out of `pending` once. So a retried
-    request, a duplicate webhook and the reconciler can all run at the same time.
+    idempotency key, and `finalize` only moves a payment out of `pending` once. After that, only a
+    late success on a `failed` payment changes anything: it is refunded. So a retried request, a
+    duplicate webhook and the reconciler can all run at the same time.
     """
 
     def __init__(
@@ -80,11 +81,22 @@ class Checkout:
                         payment.status = PaymentStatus.CAPTURED
                     else:
                         payment.status = PaymentStatus.FAILED
+                elif (
+                    payment.status == PaymentStatus.FAILED
+                    and result.status == ChargeStatus.SUCCEEDED
+                ):
+                    # The charge landed after we gave up on it. The seat may already be someone
+                    # else's and the user was told it failed, so give the money back.
+                    payment.status = PaymentStatus.REFUND_PENDING
         except IntegrityError:
             # The seat is already booked in the database. Redis lost our hold (expiry or failover)
             # and another buyer paid first. The database wins; we give the money back.
+            # A "declined" may have slipped in since the rollback, so `failed` counts too.
             payment = await _move(
-                sessions, payment_id, PaymentStatus.PENDING, PaymentStatus.REFUND_PENDING
+                sessions,
+                payment_id,
+                (PaymentStatus.PENDING, PaymentStatus.FAILED),
+                PaymentStatus.REFUND_PENDING,
             )
 
         return await self._sync(hold, payment)
@@ -101,7 +113,7 @@ class Checkout:
             return payment
         sessions = self._shards.for_show(payment.show_id)
         return await _move(
-            sessions, payment.id, PaymentStatus.REFUND_PENDING, PaymentStatus.REFUNDED
+            sessions, payment.id, (PaymentStatus.REFUND_PENDING,), PaymentStatus.REFUNDED
         )
 
     async def _create_pending(self, sessions: Sessions, hold: HoldId, user_id: int) -> Payment:
@@ -166,12 +178,15 @@ async def _require(sessions: Sessions, payment_id: str) -> Payment:
 
 
 async def _move(
-    sessions: Sessions, payment_id: str, from_status: PaymentStatus, to_status: PaymentStatus
+    sessions: Sessions,
+    payment_id: str,
+    from_statuses: tuple[PaymentStatus, ...],
+    to_status: PaymentStatus,
 ) -> Payment:
     async with sessions() as db, db.begin():
         await db.execute(
             update(Payment)
-            .where(Payment.id == payment_id, Payment.status == from_status)
+            .where(Payment.id == payment_id, Payment.status.in_(from_statuses))
             .values(status=to_status)
         )
     return await _require(sessions, payment_id)

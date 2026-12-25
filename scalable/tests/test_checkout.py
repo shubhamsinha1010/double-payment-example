@@ -1,14 +1,17 @@
 import asyncio
 import json
 
+import pytest
 from fastapi import FastAPI
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import func, select
 
 from tests.conftest import hold, pay
+from ticketing import checkout
+from ticketing.holds import _quota_key
 from ticketing.ids import HoldId
 from ticketing.models import Booking, Payment
-from ticketing.payments import ChargeStatus, FakePartner
+from ticketing.payments import ChargeResult, ChargeStatus, FakePartner, PartnerUnavailable
 from ticketing.reconcile import rebuild_seat_cache
 
 
@@ -179,3 +182,113 @@ async def test_rebuild_seat_cache_after_redis_loss(
 
     assert restored == 5
     assert (await hold(client, user=99, seat="B0", show=1)).status_code == 409
+
+
+async def fail_before_the_charge_lands(app: FastAPI, client: AsyncClient) -> str:
+    """User 1's charge is slow. The reconciler asks too early and marks the payment failed."""
+    hold_id = (await hold(client, user=1)).json()["hold_id"]
+    await app.state.checkout._create_pending(
+        app.state.shards.for_show(1), HoldId.parse(hold_id), 1
+    )
+    await app.state.reconciler.run_once()
+    assert (await pay(client, 1, hold_id)).json()["status"] == "failed"
+    return hold_id
+
+
+async def success_webhook(client: AsyncClient, partner: FakePartner, hold_id: str) -> Response:
+    body = json.dumps({"payment_id": hold_id, "status": "succeeded"}).encode()
+    headers = {"X-Signature": partner.sign(body)}
+    return await client.post("/webhooks/fake", content=body, headers=headers)
+
+
+async def test_late_charge_is_refunded_and_the_new_buyer_keeps_the_seat(
+    app: FastAPI, client: AsyncClient, partner: FakePartner
+) -> None:
+    alice = await fail_before_the_charge_lands(app, client)
+    bob = (await hold(client, user=2)).json()["hold_id"]
+
+    responses = await asyncio.gather(
+        *(success_webhook(client, partner, alice) for _ in range(5))
+    )
+
+    assert {r.status_code for r in responses} == {200}
+    assert partner.refunds == {f"refund:{alice}"}
+    retry = await pay(client, 1, alice)
+    assert (retry.status_code, retry.json()["status"]) == (409, "refunded")
+    assert (await pay(client, 2, bob)).status_code == 201
+    assert await count(app, Booking) == 1
+
+
+async def test_failed_refund_of_a_late_charge_is_retried_by_reconciler(
+    app: FastAPI, client: AsyncClient, partner: FakePartner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = await fail_before_the_charge_lands(app, client)
+
+    async def down(**_: object) -> None:
+        raise PartnerUnavailable()
+
+    with monkeypatch.context() as m:
+        m.setattr(partner, "refund", down)
+        assert (await success_webhook(client, partner, alice)).json()["status"] == "refund_pending"
+
+    await app.state.reconciler.run_once()
+
+    assert partner.refunds == {f"refund:{alice}"}
+    assert (await pay(client, 1, alice)).json()["status"] == "refunded"
+
+
+async def test_charge_that_finishes_after_the_reconciler_gave_up_is_refunded(
+    app: FastAPI, client: AsyncClient, partner: FakePartner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = (await hold(client, user=1)).json()["hold_id"]
+    charge = partner.charge
+
+    async def slow_charge(**kwargs) -> ChargeResult:
+        await app.state.reconciler.run_once()
+        return await charge(**kwargs)
+
+    monkeypatch.setattr(partner, "charge", slow_charge)
+
+    assert (await pay(client, 1, alice)).json()["status"] == "refunded"
+    assert partner.refunds == {f"refund:{alice}"}
+    assert await count(app, Booking) == 0
+
+
+async def test_late_refund_does_not_touch_the_same_users_new_purchase(
+    app: FastAPI, client: AsyncClient, partner: FakePartner, redis
+) -> None:
+    first = await fail_before_the_charge_lands(app, client)
+    second = (await hold(client, user=1)).json()["hold_id"]
+    assert (await pay(client, 1, second)).status_code == 201
+
+    await success_webhook(client, partner, first)
+
+    assert partner.refunds == {f"refund:{first}"}
+    assert (await pay(client, 1, second)).json()["status"] == "captured"
+    assert await count(app, Booking) == 1
+    # The seat still counts towards the user's seat cap.
+    assert await redis.zscore(_quota_key(1, 1), "A1") is not None
+
+
+async def test_refund_survives_a_decline_that_arrives_when_the_seat_is_gone(
+    app: FastAPI, client: AsyncClient, partner: FakePartner, redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Alice was charged, but Bob has the seat. An outdated "declined" sneaks in before our update."""
+    partner.next_outcome = "lost_reply"
+    alice = (await hold(client, user=1)).json()["hold_id"]
+    await pay(client, 1, alice)
+    await redis.flushall()
+    partner.next_outcome = ChargeStatus.SUCCEEDED
+    bob = (await hold(client, user=2)).json()["hold_id"]
+    await pay(client, 2, bob)
+    move = checkout._move
+
+    async def decline_first(*args):
+        monkeypatch.setattr(checkout, "_move", move)
+        await app.state.checkout.finalize(alice, ChargeResult(ChargeStatus.DECLINED))
+        return await move(*args)
+
+    monkeypatch.setattr(checkout, "_move", decline_first)
+
+    assert (await success_webhook(client, partner, alice)).json()["status"] == "refunded"
+    assert partner.refunds == {f"refund:{alice}"}
